@@ -65,6 +65,12 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
   endif()
 endforeach()
 
+option(HIP_EP_WHEEL_BUNDLE_CRT "Bundle Microsoft CRT and Windows SDK libraries" OFF)
+set(_crt_args)
+if(HIP_EP_WHEEL_BUNDLE_CRT)
+  list(APPEND _crt_args --with-crt)
+endif()
+
 add_custom_target(wheel ALL
   # 1. Stage the package sources into the build dir (keep source tree clean).
   COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -83,7 +89,7 @@ add_custom_target(wheel ALL
           --dest "${_libs_dir}"
           --rocm-dist "${THEROCK_DIST}"
           ${_rocm_arch_args}
-          --with-crt
+          ${_crt_args}
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${_pkg_src}/onnxruntime_ep_amdgpu" "${_libs_dir}"
   # 3. Build the wheel (PEP 517). Drop setuptools' build cache + egg-info first:
   #    they linger across runs and would re-pack stale (e.g. removed) artifacts.
