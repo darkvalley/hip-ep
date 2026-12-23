@@ -52,6 +52,39 @@ foreach(test_file ${MLIR_E2E_TESTS})
         WORKING_DIRECTORY "${test_dir}"
     )
 
+    # Per-model integer values and dynamic shape constraints; never infer dtype
+    # or index semantics from element_size alone.
+    set(_test_args)
+    if(test_name MATCHES "^test_(conv_integer_(1d|dynamic|wide)|matmul_integer_dynamic(_sequence)?)$")
+        list(APPEND _test_args --output-i32 0)
+    elseif(test_name STREQUAL "test_cumsum_model")
+        list(APPEND _test_args --input-integers 1=1)
+    elseif(test_name STREQUAL "test_gather_nd_model")
+        list(APPEND _test_args --input-integers 1=0,0,1,1)
+    elseif(test_name STREQUAL "test_topk_model")
+        list(APPEND _test_args --input-integers 1=2)
+    elseif(test_name STREQUAL "test_gqa_model")
+        list(APPEND _test_args --input-integers 5=127 --input-integers 6=128)
+    elseif(test_name STREQUAL "test_gqa_output_allocator_present_dim")
+        list(APPEND _test_args --input-shape 3=1,8,2,128 --input-shape 4=1,8,2,128
+             --input-integers 5=1 --input-integers 6=2)
+    elseif(test_name STREQUAL "test_gqa_output_allocator_packed_dim")
+        # Dense mode: physical width equals logical head dimension (256).
+        # Actual quantized codec coverage belongs in the codec-specific suite.
+        list(APPEND _test_args --input-shape 3=1,4,2,256 --input-shape 4=1,4,2,256
+             --input-integers 5=1 --input-integers 6=2)
+    elseif(test_name STREQUAL "test_paged_attention_model")
+        list(APPEND _test_args --input-integers 5=0,4 --input-integers 6=0
+             --input-integers 7=0,1,2,3,4,5,6,7)
+    elseif(test_name MATCHES "^test_if_(model|asymmetric_captures|asymmetric_byte_cond)$")
+        list(APPEND _test_args --input-integers 0=1)
+    elseif(test_name STREQUAL "test_trilu_dynamic_shape_model")
+        list(APPEND _test_args --input-integers 0=1,4,4)
+    elseif(test_name STREQUAL "test_sparse_attention_indexer_model")
+        list(APPEND _test_args --input-shape 5=1,2 --input-integers 5=1,1
+             --output-i32 0)
+    endif()
+
     # Test 2: Execute the artifact.
     # WORKING_DIRECTORY matches the compile step so hip-test resolves
     # constants.bin from the same per-test dir via DiskFileSystem(".").
@@ -60,12 +93,24 @@ foreach(test_file ${MLIR_E2E_TESTS})
             "${artifact_output}"
             --verbose
             --validate
+            ${_test_args}
         WORKING_DIRECTORY "${test_dir}"
     )
 
+    # DEPENDS orders tests but does not stop execution after a failed compile.
+    # Fixtures also make a targeted execution rerun its required compile test.
+    set_tests_properties(E2E_Compile_${test_name} PROPERTIES
+        FIXTURES_SETUP E2E_Artifact_${test_name})
     set_tests_properties(E2E_Execute_${test_name} PROPERTIES
-        DEPENDS E2E_Compile_${test_name}
-    )
+        FIXTURES_REQUIRED E2E_Artifact_${test_name})
+    if(test_name STREQUAL "test_if_model")
+        add_test(NAME E2E_Execute_test_if_model_false
+            COMMAND $<TARGET_FILE:hip-test> "${artifact_output}"
+                --verbose --validate --input-integers 0=0
+            WORKING_DIRECTORY "${test_dir}")
+        set_tests_properties(E2E_Execute_test_if_model_false PROPERTIES
+            FIXTURES_REQUIRED E2E_Artifact_${test_name})
+    endif()
 endforeach()
 
 list(LENGTH MLIR_E2E_TESTS num_tests)
