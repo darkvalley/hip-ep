@@ -2,6 +2,10 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <cstdio>
 #include "LlvmIrJit.h"
 #include "HipDevice.h"
 
@@ -677,6 +681,29 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
 // The JIT createSharingRuntime's modules share: runtime.bc and plugin bitcode
 // in its main JITDylib, initialized once. Never destroyed - the runtime's
 // static state outlives every module - and used under its mutex.
+// INIT-P1: timings use monotonic wall time; stages are not additive with totals.
+struct InitP1Timer {
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point start = Clock::now(), last = start;
+  const char *scope;
+  bool enabled;
+  explicit InitP1Timer(const char *s) : scope(s) {
+    const char *v = std::getenv("HIPDNN_EP_TIMING");
+    enabled = v && std::strcmp(v, "1") == 0;
+  }
+  void mark(const char *stage) {
+    auto now = Clock::now();
+    if (enabled) {
+      std::fprintf(stderr, "[INIT-P1] scope=%s stage=%s ms=%.3f elapsed_ms=%.3f\n",
+                   scope, stage,
+                   std::chrono::duration<double, std::milli>(now-last).count(),
+                   std::chrono::duration<double, std::milli>(now-start).count());
+      std::fflush(stderr);
+    }
+    last = now;
+  }
+};
+
 struct SharedRuntimeJit {
   std::unique_ptr<llvm::orc::LLJIT> jit;
   std::vector<AtexitEntry> atexit_dtors;
@@ -708,6 +735,7 @@ std::unique_ptr<llvm::Module> parseAndStamp(llvm::orc::LLJIT &jit,
 // The shared JIT, made on first use; null when it cannot be.
 SharedRuntimeJit *sharedRuntimeJit() {
   static SharedRuntimeJit *shared = []() -> SharedRuntimeJit * {
+    InitP1Timer timer("shared_runtime_once");
     ensureLLVMNativeTargetInitialized();
     auto jit_or_err = makeLLJITBuilder().create();
     if (!jit_or_err) {
@@ -734,6 +762,7 @@ SharedRuntimeJit *sharedRuntimeJit() {
       return nullptr;
     }
 
+    timer.mark("builder_and_shims");
     // runtime.bc and plugin bitcode share one LLVMContext, as create() has it.
     auto context = std::make_unique<llvm::LLVMContext>();
     std::vector<std::unique_ptr<llvm::Module>> modules;
@@ -748,6 +777,7 @@ SharedRuntimeJit *sharedRuntimeJit() {
           *jit, *context,
           llvm::StringRef(static_cast<const char *>(buf.data), buf.sizeBytes),
           "plugin." + std::to_string(idx++) + ".bc"));
+    timer.mark("parse_runtime_and_plugins");
     auto tsc = llvm::orc::ThreadSafeContext(std::move(context));
     for (auto &module : modules) {
       if (!module)
@@ -760,6 +790,7 @@ SharedRuntimeJit *sharedRuntimeJit() {
       }
     }
 
+    timer.mark("add_runtime_and_plugins");
     auto *result = new SharedRuntimeJit();
     auto *prev_atexit_list = tls_current_atexit_list;
     tls_current_atexit_list = &result->atexit_dtors;
@@ -771,6 +802,7 @@ SharedRuntimeJit *sharedRuntimeJit() {
       delete result;
       return nullptr;
     }
+    timer.mark("runtime_ctors");
     result->jit = std::move(jit);
     return result;
   }();
@@ -821,6 +853,7 @@ LlvmIrJit::LlvmIrJit() : impl_(std::make_unique<Impl>()) {}
 
 LlvmIrJit::~LlvmIrJit() {
   if (impl_ && impl_->shared && impl_->dylib) {
+    InitP1Timer timer("shared_unload");
     // The module's own dtors, then its JITDylib; the runtime stays.
     for (auto it = impl_->atexit_dtors.rbegin();
          it != impl_->atexit_dtors.rend(); ++it) {
@@ -839,6 +872,7 @@ LlvmIrJit::~LlvmIrJit() {
       LOG(WARNING) << "LlvmIrJit::~LlvmIrJit: removeJITDylib failed: "
                    << llvm::toString(std::move(err));
     }
+    timer.mark("remove_dylib");
     return;
   }
   if (impl_ && impl_->jit && impl_->initialized) {
@@ -865,6 +899,7 @@ LlvmIrJit::~LlvmIrJit() {
 std::unique_ptr<LlvmIrJit>
 LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
                   const std::string &module_name) {
+  InitP1Timer timer("isolated_jit");
   ensureLLVMNativeTargetInitialized();
 
   // LLJIT auto-selects the object linking layer by triple
@@ -928,6 +963,7 @@ LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
     return mod;
   };
 
+  timer.mark("builder_and_shims");
   auto module = parseAndStamp(
       llvm::StringRef(reinterpret_cast<const char *>(bitcode.data()),
                       bitcode.size()),
@@ -961,6 +997,7 @@ LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
     }
   }
 
+  timer.mark("parse_model_runtime_plugins");
   auto tsc = llvm::orc::ThreadSafeContext(std::move(context));
 
   // Add runtime first so the per-model module's external hipdnn_ep_* refs
@@ -990,6 +1027,7 @@ LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
     return nullptr;
   }
 
+  timer.mark("add_modules");
   std::unique_ptr<LlvmIrJit> result(new LlvmIrJit());
 
   // Run @llvm.global_ctors (ORC doesn't do this automatically); skipping it
@@ -1005,6 +1043,7 @@ LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
     return nullptr;
   }
 
+  timer.mark("ctors");
   result->impl_->jit = std::move(jit);
   result->impl_->initialized = true;
   return result;
@@ -1013,10 +1052,13 @@ LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
 std::unique_ptr<LlvmIrJit>
 LlvmIrJit::createSharingRuntime(const std::vector<uint8_t> &bitcode,
                                 const std::string &module_name) {
+  InitP1Timer timer("shared_model");
   SharedRuntimeJit *shared = sharedRuntimeJit();
   if (!shared)
     return nullptr;
+  timer.mark("get_runtime");
   std::lock_guard<std::mutex> lock(shared->mutex);
+  timer.mark("lock_wait");
   llvm::orc::LLJIT &jit = *shared->jit;
 
   auto context = std::make_unique<llvm::LLVMContext>();
@@ -1028,6 +1070,7 @@ LlvmIrJit::createSharingRuntime(const std::vector<uint8_t> &bitcode,
   if (!module)
     return nullptr;
 
+  timer.mark("parse_model");
   // Its own symbols first, then the runtime's and what the main JITDylib's
   // generators find.
   auto dylib = jit.createJITDylib(module_name + "." +
@@ -1047,6 +1090,7 @@ LlvmIrJit::createSharingRuntime(const std::vector<uint8_t> &bitcode,
     return nullptr;
   }
 
+  timer.mark("add_model");
   std::unique_ptr<LlvmIrJit> result(new LlvmIrJit());
   auto *prev_atexit_list = tls_current_atexit_list;
   tls_current_atexit_list = &result->impl_->atexit_dtors;
@@ -1058,6 +1102,7 @@ LlvmIrJit::createSharingRuntime(const std::vector<uint8_t> &bitcode,
     llvm::consumeError(jit.getExecutionSession().removeJITDylib(*dylib));
     return nullptr;
   }
+  timer.mark("model_ctors");
   result->impl_->shared = shared;
   result->impl_->dylib = &*dylib;
   return result;
