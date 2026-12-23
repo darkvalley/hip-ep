@@ -2,6 +2,9 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
+#include <chrono>
+#include <cstring>
+#include <cstdio>
 #include "InferenceState.h"
 
 #include "LoadedArtifact.h"
@@ -22,21 +25,47 @@ DEF_ENV_PARAM(MORPHIZEN_DEBUG_MLIR_BACKEND, "0")
 namespace mlir_compilation::customop {
 
 namespace {
+// INIT-P1: timings use monotonic wall time; stages are not additive with totals.
+struct InitP1Timer {
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point start = Clock::now(), last = start;
+  const char *scope;
+  bool enabled;
+  explicit InitP1Timer(const char *s) : scope(s) {
+    const char *v = std::getenv("HIPDNN_EP_TIMING");
+    enabled = v && std::strcmp(v, "1") == 0;
+  }
+  void mark(const char *stage) {
+    auto now = Clock::now();
+    if (enabled) {
+      std::fprintf(stderr, "[INIT-P1] scope=%s stage=%s ms=%.3f elapsed_ms=%.3f\n",
+                   scope, stage,
+                   std::chrono::duration<double, std::milli>(now-last).count(),
+                   std::chrono::duration<double, std::milli>(now-start).count());
+      std::fflush(stderr);
+    }
+    last = now;
+  }
+};
+
 // Resolve inference_init from the loaded artifact, call it with the session's
 // init config, and return the opaque state. FATALs (like the rest of create())
 // on a missing symbol or non-zero return.
 void *runInit(const LoadedArtifact &artifact, morphizen::FileSystem *fs,
               const hipdnn_ep_init_config *config) {
+  InitP1Timer timer("session_init");
   auto init_fn = artifact.get_method<int, void **, void *, const void *>(
       hipdnn::abi::kInferenceInit);
   if (!init_fn) {
     LOG(FATAL) << "inference_init not found in artifact.";
   }
+  timer.mark("lookup_init");
   void *state = nullptr;
   int ret = init_fn(&state, static_cast<void *>(fs), config);
   if (ret != 0) {
     LOG(FATAL) << "inference_init() failed with code: " << ret;
   }
+  timer.mark("init_call");
   return state;
 }
 } // namespace
@@ -70,7 +99,9 @@ InferenceState::InferenceState(PrivateTag, void *state,
       cleanup_fn_(nullptr), begin_compute_fn_(nullptr),
       set_output_allocator_fn_(nullptr), flush_op_profile_fn_(nullptr),
       add_cpu_profile_fn_(nullptr) {
+  InitP1Timer timer("session_entrypoints");
   resolveEntryPoints(*artifact_);
+  timer.mark("resolve");
 
   MY_LOG(2) << "begin_compute symbol "
             << (begin_compute_fn_ ? "resolved" : "not exported (no-op)");

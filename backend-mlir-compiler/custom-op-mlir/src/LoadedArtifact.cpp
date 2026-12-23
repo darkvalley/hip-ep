@@ -2,6 +2,9 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * Licensed under the MIT License.
  */
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include "LoadedArtifact.h"
 
 #include "../../common/temp_path.hpp"
@@ -20,6 +23,29 @@
 namespace mlir_compilation::customop {
 
 namespace {
+
+// INIT-P1: timings use monotonic wall time; stages are not additive with totals.
+struct InitP1Timer {
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point start = Clock::now(), last = start;
+  const char *scope;
+  bool enabled;
+  explicit InitP1Timer(const char *s) : scope(s) {
+    const char *v = std::getenv("HIPDNN_EP_TIMING");
+    enabled = v && std::strcmp(v, "1") == 0;
+  }
+  void mark(const char *stage) {
+    auto now = Clock::now();
+    if (enabled) {
+      std::fprintf(stderr, "[INIT-P1] scope=%s stage=%s ms=%.3f elapsed_ms=%.3f\n",
+                   scope, stage,
+                   std::chrono::duration<double, std::milli>(now-last).count(),
+                   std::chrono::duration<double, std::milli>(now-start).count());
+      std::fflush(stderr);
+    }
+    last = now;
+  }
+};
 
 std::string nativeExtension() {
 #ifdef _WIN32
@@ -66,10 +92,21 @@ std::unique_ptr<LoadedArtifact> LoadedArtifact::createInMemory(
   art->kind_ = kind;
 
   if (kind == ArtifactKind::LLVM_IR) {
-    auto jit = LlvmIrJit::create(bytes, module_name);
+    // Capture once, for the process lifetime. Only explicit "1" enables this.
+    static const bool shared = [] {
+      const char *v = std::getenv("HIPDNN_EP_SHARED_JIT");
+      return v && std::strcmp(v, "1") == 0;
+    }();
+    InitP1Timer timer(shared ? "artifact_shared" : "artifact_isolated");
+    auto jit = shared ? LlvmIrJit::createSharingRuntime(bytes, module_name)
+                      : LlvmIrJit::create(bytes, module_name);
+    timer.mark(jit ? "load_ok" : "load_failed");
     if (!jit) {
       if (error)
-        *error = "LlvmIrJit::create failed for '" + module_name + "'";
+        *error = std::string(shared ? "LlvmIrJit::createSharingRuntime"
+                                    : "LlvmIrJit::create") +
+                 " failed for '" + module_name + "'";
+      // No automatic fallback after partially initialized shared state.
       return nullptr;
     }
     art->backend_ = std::move(jit);
